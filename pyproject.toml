@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vetop-plus"
+version = "0.1.0"
+description = "Live terminal monitor for NEC SX-Aurora Vector Engines and AMD or NVIDIA GPUs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "XpressAI"}]
+classifiers = [
+  "Environment :: Console :: Curses",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Repository = "https://github.com/XpressAI/vetop-plus"
+Issues = "https://github.com/XpressAI/vetop-plus/issues"
+
+[project.scripts]
+"vetop+" = "vetop_plus.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 104
+
+[tool.ruff.lint]
+extend-select = ["I"]
