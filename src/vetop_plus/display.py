@@ -146,7 +146,14 @@ class Panel:
     def memory(self, row, label, device):
         used, total = device.get("used_kib"), device.get("total_kib")
         value = used / total * 100 if used is not None and total else None
-        detail = f"{gib(used)}/{gib(total)}" if total else "—"
+        if total:
+            if self.width >= 26:
+                detail = f"{gib(used)}/{gib(total)}"
+            else:
+                u = "—" if used is None else f"{used / 2**20:.1f}"
+                detail = f"{u}/{total / 2**20:.0f}G"
+        else:
+            detail = "—"
         self.put(row, 0, label, QUIET)
         self.bar(row, 6, self.width - 7 - len(detail), value, self.color)
         self.right(row, detail, WHITE)
@@ -155,29 +162,54 @@ class Panel:
 class View:
     def __init__(self, args):
         self.args = args
+        self.ve_nodes = list(getattr(args, "ves", None) or [getattr(args, "ve", 0)])
+        self.active_ve = 0
         self.interval = args.interval
         self.host = safe(socket.gethostname().split(".")[0])
         self.threads = False
         self.paused = self.help = False
         self.sort = self.scroll = 0
-        self.history = {k: deque(maxlen=600) for k in ("ve", "gpu", "sched", "rpc", "mem")}
+        self.history = {k: deque(maxlen=600) for k in ("gpu", "rpc", "mem")}
+        self.ve_history = {}
         self.current = None
+
+    def _ves(self, d):
+        ves = d.get("ves")
+        if ves:
+            return ves
+        ve = d["ve"]
+        return [ve if "node" in ve else {**ve, "node": self.ve_nodes[0]}]
+
+    def _ve_series(self, node):
+        if node not in self.ve_history:
+            self.ve_history[node] = {"ve": deque(maxlen=600), "sched": deque(maxlen=600)}
+        return self.ve_history[node]
+
+    def _all_series(self):
+        yield from self.history.values()
+        for entry in self.ve_history.values():
+            yield from entry.values()
 
     def add(self, data):
         if self.paused:
             return
         self.current = data
-        ve, gpu = data["ve"], data["gpu"]
+        gpu = data["gpu"]
+        for ve in self._ves(data):
+            node = ve.get("node", self.ve_nodes[0])
+            series = self._ve_series(node)
+            series["ve"].append(ve["metrics"].get("vector"))
+            series["sched"].append(ve.get("scheduled"))
         for key, val in [
-            ("ve", ve["metrics"].get("vector")),
             ("gpu", gpu.get("busy")),
-            ("sched", ve.get("scheduled")),
             ("mem", gpu.get("memory_busy")),
             ("rpc", data["server"].get("rpc")),
         ]:
             self.history[key].append(val)
 
     def key(self, k):
+        ves = self._ves(self.current) if self.current else []
+        n_ves = len(ves)
         if k in (ord("q"), ord("Q"), 27):
             if self.help:
                 self.help = False
@@ -185,6 +217,18 @@ class View:
                 return False
         elif k in (ord("?"), ord("h")):
             self.help = not self.help
+        elif k in (ord("v"), ord("]"), curses.KEY_RIGHT):
+            if n_ves > 1:
+                self.active_ve = (self.active_ve + 1) % n_ves
+        elif k in (ord("V"), ord("["), curses.KEY_LEFT):
+            if n_ves > 1:
+                self.active_ve = (self.active_ve - 1) % n_ves
+        elif ord("0") <= k <= ord("9"):
+            target = k - ord("0")
+            for idx, ve in enumerate(ves):
+                if ve.get("node") == target:
+                    self.active_ve = idx
+                    break
         elif k in (ord("t"), 9):
             self.threads = not self.threads
             self.scroll = 0
@@ -196,7 +240,7 @@ class View:
         elif k in (ord("+"), ord("="), ord("-")):
             if not self.paused:
                 self.interval = min(10, max(0.25, self.interval * (2 if k == ord("-") else 0.5)))
-                for series in self.history.values():
+                for series in self._all_series():
                     if series:
                         newest = series[-1]
                         series.clear()
@@ -206,25 +250,47 @@ class View:
         elif k in (curses.KEY_DOWN, ord("j")):
             self.scroll += 1
         elif k == ord("r"):
-            for series in self.history.values():
+            for series in self._all_series():
                 series.clear()
             self.scroll = 0
         return True
 
     def devices(self, c, top, split, d):
-        ve, gpu, m = d["ve"], d["gpu"], d["ve"]["metrics"]
-        for is_ve, dev in [(True, ve), (False, gpu)]:
-            ident = (
-                "VE" + str(self.args.ve) if is_ve else "GPU" + str(gpu.get("index", self.args.gpu or 0))
-            )
-            w = split if is_ve else c.w - split
-            color, base = (AQUA, VE_BASE) if is_ve else (PURPLE, GPU_BASE)
-            series = self.history["ve" if is_ve else "gpu"]
-            val = m.get("vector") if is_ve else gpu.get("busy")
+        ves = self._ves(d)
+        gpu = d["gpu"]
+        multi = len(ves) > 1
+        if not multi:
+            slots = [
+                (0, split, True, 0, ves[0]),
+                (split, c.w - split, False, None, gpu),
+            ]
+        else:
+            cards = [(True, idx, ve) for idx, ve in enumerate(ves)] + [(False, None, gpu)]
+            xs = [round(i * c.w / len(cards)) for i in range(len(cards) + 1)]
+            slots = [
+                (xs[i], xs[i + 1] - xs[i], is_ve, idx, dev)
+                for i, (is_ve, idx, dev) in enumerate(cards)
+            ]
+        for x, w, is_ve, idx, dev in slots:
+            if is_ve:
+                node = dev.get("node", self.ve_nodes[0])
+                m = dev["metrics"]
+                prefix = "▶ " if (multi and idx == self.active_ve) else ""
+                ident = f"{prefix}VE{node}"
+                color, base = AQUA, VE_BASE
+                ve_hist = self._ve_series(node)
+                series = ve_hist["ve"]
+                val = m.get("vector")
+            else:
+                m = {}
+                ident = "GPU" + str(gpu.get("index", self.args.gpu or 0))
+                color, base = PURPLE, GPU_BASE
+                series = self.history["gpu"]
+                val = gpu.get("busy")
             p = Panel(
                 c,
                 1,
-                0 if is_ve else split,
+                x,
                 top,
                 w,
                 ident + "  " + safe(dev.get("name", "offline")),
@@ -238,7 +304,7 @@ class View:
             label = "Vector" if is_ve else "Engine"
             p.put(1, 0, label + "  " + pct(val), color, True)
             rate = (
-                num(m.get("gflops"), " GFLOP/s", 1)
+                num(m.get("gflops"), " GFLOP/s" if p.width >= 38 else " GF/s", 1)
                 if is_ve
                 else ("VRAM busy " if p.width >= 34 else "Mem ") + pct(gpu.get("memory_busy"))
             )
@@ -257,10 +323,24 @@ class View:
                     QUIET,
                 )
             if is_ve:
-                p.put(info, 0, "Scheduled " + pct(ve.get("scheduled")), GOLD)
-                p.spark(info, 18, p.width - 31, self.history["sched"], GOLD)
-                if p.width >= 35:
+                if p.width >= 38:
+                    p.put(info, 0, "Scheduled " + pct(dev.get("scheduled")), GOLD)
+                    p.spark(info, 18, p.width - 31, ve_hist["sched"], GOLD)
                     p.right(info, "Avg VL " + num(m.get("avgvl"), "", 0), WHITE)
+                else:
+                    left = "Sched " + pct(dev.get("scheduled"))
+                    right = "VL " + num(m.get("avgvl"), "", 0)
+                    p.put(info, 0, left, GOLD)
+                    if p.width >= len(left) + len(right) + 5:
+                        p.spark(
+                            info,
+                            len(left) + 2,
+                            p.width - len(left) - len(right) - 4,
+                            ve_hist["sched"],
+                            GOLD,
+                        )
+                    if p.width >= len(left) + len(right) + 1:
+                        p.right(info, right, WHITE)
             else:
                 p.pair(
                     info,
@@ -269,16 +349,14 @@ class View:
                         if gpu.get("vendor") == "nvidia"
                         else "Hotspot " + temp(gpu.get("junction"))
                     ),
-                    "Mem " + num(gpu.get("memory_clock"), " MHz", 0),
+                    "Mem " + num(gpu.get("memory_clock"), " MHz" if p.width >= 26 else "M", 0),
                 )
-                p.spark(info, 14, p.width - 28, self.history["mem"], PURPLE)
+                if p.width >= 34:
+                    p.spark(info, 14, p.width - 28, self.history["mem"], PURPLE)
             p.memory(info + 1, "HBM" if is_ve else "VRAM", dev)
-            sensor = (
-                temp(dev.get("temp"))
-                + "   "
-                + num(dev.get("watts"), " W")
-                + (" (12V)" if dev.get("power_source") == "12V" else "")
-            )
+            src = " (12V)" if (dev.get("power_source") == "12V" and p.width >= 26) else ""
+            sep = "   " if p.width >= 26 else " "
+            sensor = temp(dev.get("temp")) + sep + num(dev.get("watts"), " W") + src
             right = (
                 "Fan " + num(dev.get("fan_percent"), "%", 0)
                 if dev.get("vendor") == "nvidia"
@@ -287,7 +365,7 @@ class View:
             p.pair(info + 2, sensor, right, TEXT, QUIET)
             if top >= 11:
                 detail = (
-                    "HBM " + temp(ve.get("hbm_temp")) if is_ve else "GTT " + gib(gpu.get("gtt_kib"))
+                    "HBM " + temp(dev.get("hbm_temp")) if is_ve else "GTT " + gib(gpu.get("gtt_kib"))
                 )
                 if dev.get("vendor") == "nvidia":
                     free = (
@@ -299,14 +377,16 @@ class View:
                 p.pair(info + 3, detail, dev.get("pcie") or "—", QUIET, QUIET)
 
     def cores(self, c, y, h, split, d):
-        ve = d["ve"]
+        ves = self._ves(d)
+        ve = ves[min(self.active_ve, len(ves) - 1)]
         rows = ve["cores"]
         badge = (
             "THROTTLED"
             if ve.get("throttle")
             else f"{ve.get('pmc_threads', 0)}/{len(ve['threads'])} counters"
         )
-        p = Panel(c, y, 0, h, split, "Vector cores", AQUA, badge)
+        title = f"Vector cores  VE{ve.get('node', 0)}" if len(ves) > 1 else "Vector cores"
+        p = Panel(c, y, 0, h, split, title, AQUA, badge)
         if ve.get("throttle"):
             p.right(0, " THROTTLED ", RED, True)
         if "error" in ve:
@@ -348,9 +428,12 @@ class View:
             )
 
     def detail(self, c, y, h, split, d):
-        m = d["ve"]["metrics"]
+        ves = self._ves(d)
+        ve = ves[min(self.active_ve, len(ves) - 1)]
+        m = ve["metrics"]
         log = d["server"]
-        p = Panel(c, y, split, h, c.w - split, "Execution", GOLD, "VE1 counters")
+        title = f"Execution  VE{ve.get('node', 0)}" if len(ves) > 1 else "Execution"
+        p = Panel(c, y, split, h, c.w - split, title, GOLD, "VE1 counters")
         lines = [
             (
                 "Arithmetic" if p.width >= 37 else "ALU",
@@ -423,20 +506,29 @@ class View:
             p.spark(6, 5, p.width - 5, self.history["rpc"], GREEN)
 
     def tasks(self, c, y, h, d):
-        rows = d["ve"]["threads" if self.threads else "processes"]
+        ves = self._ves(d)
+        multi = len(ves) > 1
+        bucket = "threads" if self.threads else "processes"
+        rows = [
+            t if "ve" in t else {**t, "ve": ve.get("node", 0)}
+            for ve in ves
+            for t in ve[bucket]
+        ]
         key, heading = SORTS[self.sort]
         rows = sorted(rows, key=lambda t: t[key] if t[key] is not None else -1, reverse=True)
         if h < 4:
             if rows and h:
                 t = rows[0]
+                tag = f"VE{t['ve']}  " if multi else ""
                 c.put(
                     y,
                     2,
-                    f"PID {t['pid']}  {safe(t['name'])[:18]}    Sched {pct(t['scheduled'])}    Vector {pct(t['vector'])}    RSS {gib(t['rss_kib'])}",
+                    f"{tag}PID {t['pid']}  {safe(t['name'])[:18]}    Sched {pct(t['scheduled'])}    Vector {pct(t['vector'])}    RSS {gib(t['rss_kib'])}",
                     TEXT,
                 )
             if h >= 2:
-                free = d["ve"].get("free_kib")
+                frees = [v.get("free_kib") for v in ves if v.get("free_kib") is not None]
+                free = sum(frees) if frees else None
                 c.put(
                     y + 1,
                     2,
@@ -458,7 +550,8 @@ class View:
             c, y, 0, h, c.w, f"VE {title.lower()}  {len(rows)}", PURPLE, "sort  " + heading + " ↓"
         )
         if not rows:
-            p.put(2, 0, "No VE tasks" if "error" not in d["ve"] else "Waiting for VEOS", QUIET)
+            all_err = all("error" in v for v in ves)
+            p.put(2, 0, "Waiting for VEOS" if all_err else "No VE tasks", QUIET)
             return
         cols = [
             ("PID", 8, lambda t: str(t["pid"])),
@@ -478,17 +571,21 @@ class View:
             ("VL", 6, lambda t: num(t["avgvl"], digits=0)),
             ("RSS", 9, lambda t: gib(t["rss_kib"])),
         ]
-        if c.w >= 100:
-            cols[6:6] = [
+        if multi:
+            cols.insert(0, ("VE", 4, lambda t: f"VE{t['ve']}"))
+        if c.w >= (104 if multi else 100):
+            idx = 7 if multi else 6
+            cols[idx:idx] = [
                 ("Arith", 8, lambda t: pct(t["arithmetic"])),
                 ("Load", 8, lambda t: pct(t["load"])),
             ]
-        if c.w >= 128:
-            cols[8:8] = [
+        if c.w >= (132 if multi else 128):
+            idx = 9 if multi else 8
+            cols[idx:idx] = [
                 ("L1 miss", 9, lambda t: pct(t["l1"])),
                 ("LLC hit", 9, lambda t: pct(t["llc_hit"])),
             ]
-        name_w = p.width - sum(w for _, w, _ in cols)
+        name_w = max(8, p.width - sum(w for _, w, _ in cols))
         for i, t in enumerate([None] + rows[self.scroll : self.scroll + cap], 1):
             p.put(
                 i,
@@ -500,7 +597,11 @@ class View:
             col = name_w
             for name, w, get in cols:
                 val = name if not t else get(t)
-                color = PURPLE if name == heading else (QUIET if not t else TEXT)
+                color = (
+                    AQUA
+                    if (t and name == "VE")
+                    else (PURPLE if name == heading else (QUIET if not t else TEXT))
+                )
                 p.put(i, col, val[-w:].rjust(w), color)
                 col += w
 
@@ -510,7 +611,10 @@ class View:
             c.put(0, 0, "vetop+  Enlarge to 80 x 22   q quit", GOLD, True)
             return c
         d = self.current
-        ve = d["ve"]
+        ves = self._ves(d)
+        multi = len(ves) > 1
+        self.active_ve = min(self.active_ve, len(ves) - 1)
+        ve = ves[self.active_ve]
         c.put(0, 1, "VE", AQUA, True)
         c.put(0, 3, "TOP", WHITE, True)
         c.put(0, 6, "+", AQUA, True)
@@ -522,7 +626,15 @@ class View:
             f"{detail}    {self.interval:g}s    {time.strftime('%H:%M:%S', time.localtime(d['time']))}"
         )
         c.put(0, w - 1 - len(status), status, TEXT)
-        footer = " q quit  ? help  Tab threads  s sort  ↑↓ scroll  Space pause  +/- rate  r reset "
+        if multi:
+            footer = (
+                " q quit  ? help  v/←→ VE  Tab threads  s sort  ↑↓ scroll"
+                "  Space pause  +/- rate  r reset "
+                if w >= 92
+                else " q quit  ? help  v VE  Tab threads  s sort  ↑↓ scroll  Space pause  +/-  r "
+            )
+        else:
+            footer = " q quit  ? help  Tab threads  s sort  ↑↓ scroll  Space pause  +/- rate  r reset "
         if self.threads:
             footer = footer.replace("Tab threads", "Tab overview")
         c.put(h - 1, 0, footer, QUIET)
@@ -531,14 +643,16 @@ class View:
             return c
         split = max(45, round(0.55 * w))
         n = len(ve["cores"]) or 8
+        n_threads = sum(len(v["threads"]) for v in ves)
+        n_procs = sum(len(v["processes"]) for v in ves)
         if self.threads:
-            top = min(21, max(8, h - 5 - max(8, len(ve["threads"]))))
+            top = min(21, max(8, h - 5 - max(8, n_threads)))
         else:
             top = min(
                 19,
                 max(
                     8,
-                    h - 2 - max(11, n + 3 + max(0, min(3, h - 30))) - max(4, len(ve["processes"]) + 3),
+                    h - 2 - max(11, n + 3 + max(0, min(3, h - 30))) - max(4, n_procs + 3),
                 ),
             )
         self.devices(c, top, split, d)
@@ -570,8 +684,8 @@ class View:
             ("Memory", "GiB. Per-thread RSS is shared by its process. GPU GTT is host RAM."),
             ("Power", "VE watts from VEDA or 12V rails. NVIDIA reports fan speed in %."),
             ("Graphs", "One column per sample. Both use a fixed scale from 0% to 100%."),
-            ("Controls", "Tab switches thread view. Space freezes. + faster, - slower."),
-            ("More", "s sorts, j/k or arrows scroll, r resets history, q quits."),
+            ("Controls", "Tab switches thread view. v/←→/0-9 selects active VE. Space pauses."),
+            ("More", "+/- rate, s sorts, j/k or arrows scroll, r resets history, q quits."),
         ]
         for i, (title, text) in enumerate(rows, 1):
             p.put(i, 0, title, AQUA, True)

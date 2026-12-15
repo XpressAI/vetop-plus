@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from vetop_plus import display, metrics, veos
+from vetop_plus import cli, display, metrics, veos
 
 
 def point(t, threads=8):
@@ -136,3 +136,107 @@ class TestVE(unittest.TestCase):
                     self.assertLessEqual(len(frame.splitlines()), h)
                     self.assertLessEqual(max(map(len, frame.splitlines())), w)
             self.assertFalse(view.key(ord("q")))
+
+    def test_ve20b_board_and_discovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for idx in (0, 1):
+                ve = root / f"ve{idx}"
+                dev = ve / "device"
+                dev.mkdir(parents=True)
+                (ve / "model").write_text("2\n")
+                (ve / "type").write_text("203\n")
+                (ve / "clock_chip").write_text("1600\n")
+                (ve / "ve_state").write_text("1\n")
+                (ve / "throttling_level").write_text("0\n")
+                (ve / "cores_enable").write_text("0x0003cf\n")
+                (dev / "current_link_speed").write_text("8.0 GT/s PCIe\n")
+                (dev / "current_link_width").write_text("16\n")
+                for slot in range(10):
+                    val = (50 + slot) * 1000000 if (0x3CF & (1 << slot)) else 0
+                    (ve / f"sensor_{14 + slot}").write_text(f"{val}\n")
+                for hbm in range(32, 38):
+                    (ve / f"sensor_{hbm}").write_text("48\n")
+                (ve / "sensor_8").write_text("12125000\n")
+                (ve / "sensor_9").write_text("12125000\n")
+                (ve / "sensor_12").write_text("6100\n")
+                (ve / "sensor_13").write_text("620\n")
+                (ve / "sensor_29").write_text("\n")
+            self.assertEqual(metrics.ve_devices(root), [0, 1])
+            hw = metrics.board(root / "ve0")
+            self.assertEqual(hw["name"], "SX-Aurora 20B")
+            self.assertEqual(hw["clock"], 1600)
+            self.assertEqual(hw["pcie"], "8 GT/s x16")
+            self.assertEqual(len(hw["temps"]), 8)
+            self.assertEqual(hw["temp"], 59.0)
+            self.assertEqual(hw["hbm_temp"], 48.0)
+            self.assertIsNone(hw["fan"])
+            self.assertAlmostEqual(hw["watts"], 12.125 * 6.72, places=2)
+
+    def test_parse_ves(self):
+        self.assertEqual(cli.parse_ves("0"), [0])
+        self.assertEqual(cli.parse_ves("0,1"), [0, 1])
+        self.assertEqual(cli.parse_ves("1, 0, 1"), [1, 0])
+        for bad in ("", "-1", "0,", "abc"):
+            with self.assertRaises(ValueError):
+                cli.parse_ves(bad)
+
+    def test_multi_ve_render_and_focus(self):
+        ve0 = metrics.analyze(point(1), point(2), 1600, node=0)
+        ve0.update(
+            name="SX-Aurora 20B", clock=1600, temp=56.0, hbm_temp=49.0, watts=86.5, pcie="8 GT/s x16"
+        )
+        ve1 = metrics.analyze(point(1), point(2), 1600, node=1)
+        ve1["processes"][0]["pid"] = 20
+        ve1.update(
+            name="SX-Aurora 20B", clock=1600, temp=46.0, hbm_temp=38.0, watts=84.0, pcie="8 GT/s x16"
+        )
+        gpu = {
+            "vendor": "nvidia",
+            "index": 0,
+            "name": "NVIDIA A100 80GB PCIe",
+            "pcie": "Gen 4 x16",
+            "busy": 40,
+            "memory_busy": 22,
+            "used_kib": 20 << 20,
+            "total_kib": 80 << 20,
+            "clock": 1410,
+            "memory_clock": 1215,
+            "temp": 36,
+            "watts": 72.0,
+            "power_limit_w": 300,
+            "fan_percent": None,
+        }
+        view = display.View(SimpleNamespace(ve=0, ves=[0, 1], gpu=0, interval=1))
+        view.add(
+            {
+                "time": 200,
+                "ve": ve0,
+                "ves": [ve0, ve1],
+                "gpu": gpu,
+                "server": {},
+                "host": {"cpu": 10, "used_kib": 4 << 20, "swap_kib": 0},
+            }
+        )
+        screen = view.render(37, 120).printout()
+        for label in (
+            "▶ VE0  SX-Aurora 20B",
+            "VE1  SX-Aurora 20B",
+            "NVIDIA A100",
+            "Vector cores  VE0",
+            "Execution  VE0",
+        ):
+            self.assertIn(label, screen)
+        self.assertTrue(view.key(ord("v")))
+        screen1 = view.render(37, 120).printout()
+        self.assertIn("▶ VE1  SX-Aurora 20B", screen1)
+        self.assertIn("Vector cores  VE1", screen1)
+        self.assertIn("Execution  VE1", screen1)
+        self.assertTrue(view.key(ord("0")))
+        self.assertEqual(view.active_ve, 0)
+        for k in "vVt?htsr+-":
+            self.assertTrue(view.key(ord(k)))
+            for h, w in [(15, 44), (22, 80), (24, 80), (32, 104), (37, 120), (40, 160)]:
+                frame = view.render(h, w).printout()
+                self.assertLessEqual(len(frame.splitlines()), h)
+                self.assertLessEqual(max(map(len, frame.splitlines())), w)

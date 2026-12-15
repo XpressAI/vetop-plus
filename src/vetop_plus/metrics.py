@@ -109,9 +109,12 @@ def rates(items, elapsed, mhz, cores):
     }
 
 
-def analyze(prev, curr, mhz):
+def analyze(prev, curr, mhz, node=None):
     if "error" in curr:
-        return {"error": curr["error"], "cores": [], "processes": [], "threads": [], "metrics": {}}
+        res = {"error": curr["error"], "cores": [], "processes": [], "threads": [], "metrics": {}}
+        if node is not None:
+            res["node"] = node
+        return res
     before = prev if prev and "error" not in prev else {}
     elapsed = curr["stamp"] - before.get("stamp", curr["stamp"])
     n = len(curr["cores"])
@@ -124,18 +127,19 @@ def analyze(prev, curr, mhz):
         cpu = None
         if prev_t and elapsed and t["utime"] >= prev_t["utime"]:
             cpu = percent(t["utime"] - prev_t["utime"], elapsed * 1e6)
-        threads.append(
-            dict(
-                pid=t["pid"],
-                tid=t["tid"],
-                core=t["core"],
-                name=t["name"],
-                state=t["state"],
-                rss_kib=t["rss"],
-                scheduled=cpu,
-                **rates([d], elapsed, mhz, 1),
-            )
+        entry = dict(
+            pid=t["pid"],
+            tid=t["tid"],
+            core=t["core"],
+            name=t["name"],
+            state=t["state"],
+            rss_kib=t["rss"],
+            scheduled=cpu,
+            **rates([d], elapsed, mhz, 1),
         )
+        if node is not None:
+            entry["ve"] = node
+        threads.append(entry)
         counters.append(d)
 
     cores = []
@@ -165,21 +169,22 @@ def analyze(prev, curr, mhz):
         main = next((t for t in group if t["tid"] == pid), group[0])
         running = sum(t["state"] == "R" for t in group)
         scheduled = [t["scheduled"] for t in group if t["scheduled"] is not None]
-        processes.append(
-            dict(
-                pid=pid,
-                name=main["name"],
-                workers=len(group),
-                running=running,
-                rss_kib=main["rss_kib"],
-                scheduled=sum(scheduled) if scheduled else None,
-                **rates([counters[i] for i in indices], elapsed, mhz, n),
-            )
+        proc = dict(
+            pid=pid,
+            name=main["name"],
+            workers=len(group),
+            running=running,
+            rss_kib=main["rss_kib"],
+            scheduled=sum(scheduled) if scheduled else None,
+            **rates([counters[i] for i in indices], elapsed, mhz, n),
         )
+        if node is not None:
+            proc["ve"] = node
+        processes.append(proc)
 
     sched = [t["scheduled"] for t in cores if t["scheduled"] is not None]
     valid = [d for d in counters if d.get("vector") is not None]
-    return {
+    res = {
         "cores": cores,
         "processes": processes,
         "threads": threads,
@@ -191,6 +196,9 @@ def analyze(prev, curr, mhz):
         "used_kib": curr["used"],
         "free_kib": curr["free"],
     }
+    if node is not None:
+        res["node"] = node
+    return res
 
 
 def link(device):
@@ -198,9 +206,50 @@ def link(device):
     return f"{speed.split()[0].removesuffix('.0')} GT/s x{width}" if speed and width else None
 
 
+VE_MODELS = {
+    ("1", "16"): "10CE",
+    ("1", "18"): "10C",
+    ("1", "130"): "10C",
+    ("1", "131"): "10B",
+    ("1", "132"): "10C",
+    ("1", "133"): "10BE",
+    ("1", "134"): "10A",
+    ("1", "135"): "10BE",
+    ("1", "136"): "10B",
+    ("1", "147"): "10BE",
+    ("1", "162"): "10C",
+    ("1", "163"): "10B",
+    ("1", "165"): "10A",
+    ("1", "166"): "10A",
+    ("1", "167"): "10AE",
+    ("2", "89"): "20C",
+    ("2", "201"): "20C",
+    ("2", "203"): "20B",
+    ("2", "218"): "20B",
+    ("2", "233"): "20B",
+    ("2", "235"): "20A",
+}
+
+
+def ve_devices(root=Path("/sys/class/ve")):
+    nodes = []
+    if root.exists():
+        for entry in root.glob("ve[0-9]*"):
+            if entry.name[2:].isdigit():
+                nodes.append(int(entry.name[2:]))
+    return sorted(nodes)
+
+
+def ve_list(root=Path("/sys/class/ve")):
+    for node in ve_devices(root):
+        info = board(root / f"ve{node}")
+        yield node, info.get("name", "SX-Aurora"), info.get("pcie")
+
+
 def board(root):
     model, code = read(root / "model"), read(root / "type")
-    name = "SX-Aurora 10CE" if (model, code) == ("1", "16") else "SX-Aurora"
+    variant = VE_MODELS.get((model, code))
+    name = f"SX-Aurora {variant}" if variant else "SX-Aurora"
     result = {
         "name": name,
         "clock": number(root / "clock_chip"),
@@ -208,10 +257,10 @@ def board(root):
         "throttle": number(root / "throttling_level"),
         "pcie": link(root / "device"),
     }
-    if code != "16" or model != "1":
+    if model not in ("1", "2"):
         return result
 
-    # 10CE sensor numbering includes disabled physical core slots.
+    # VE10/VE20 sensor numbering includes disabled physical core slots.
     def s(i, scale=1):
         return number(root / f"sensor_{i}", scale)
 
@@ -396,24 +445,29 @@ class ServerLog:
 
 class Sampler:
     def __init__(self, args):
-        self.reader = veos.Reader(args.ve)
-        self.root = Path(f"/sys/class/ve/ve{args.ve}")
+        nodes = list(getattr(args, "ves", None) or [getattr(args, "ve", 0)])
+        self.nodes = nodes
+        self.readers = {node: veos.Reader(node) for node in nodes}
+        self.roots = {node: Path(f"/sys/class/ve/ve{node}") for node in nodes}
+        self.previous = {node: None for node in nodes}
         self.gpu = GPU(args.gpu_vendor, args.gpu)
         self.server = ServerLog(args.log)
-        self.previous = None
         self.cpu = None
 
     def sample(self):
-        raw = self.reader.read()
-        hw = board(self.root)
-        data = analyze(self.previous, raw, hw.get("clock"))
-        self.previous = raw
-        data.update(hw)
-        if raw.get("board_power") is not None:
-            data["watts"] = raw["board_power"]
-            data["power_source"] = "VEDA"
-        elif hw.get("watts") is not None:
-            data["power_source"] = "12V"
+        ves = []
+        for node in self.nodes:
+            raw = self.readers[node].read()
+            hw = board(self.roots[node])
+            data = analyze(self.previous[node], raw, hw.get("clock"), node=node)
+            self.previous[node] = raw
+            data.update(hw)
+            if raw.get("board_power") is not None:
+                data["watts"] = raw["board_power"]
+                data["power_source"] = "VEDA"
+            elif hw.get("watts") is not None:
+                data["power_source"] = "12V"
+            ves.append(data)
         cpu = list(map(int, read(Path("/proc/stat")).splitlines()[0].split()[1:9]))
         total, idle = sum(cpu), sum(cpu[3:5])
         busy = None
@@ -427,7 +481,8 @@ class Sampler:
         }
         return {
             "time": time.time(),
-            "ve": data,
+            "ve": ves[0],
+            "ves": ves,
             "gpu": self.gpu.read(),
             "server": self.server.sample(),
             "host": {
@@ -439,5 +494,6 @@ class Sampler:
         }
 
     def close(self):
-        self.reader.close()
+        for reader in self.readers.values():
+            reader.close()
         self.gpu.close()

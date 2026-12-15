@@ -28,12 +28,13 @@ vetop+ --color
 
 ## Select a device
 
-The dashboard shows one VE node and one GPU. The default is VE0 and the lowest numbered AMD DRM card, falling back to NVIDIA index 0. With an explicit index, automatic selection first checks for a matching AMD card and then tries that NVIDIA index. Use `--gpu-vendor` to select a specific backend.
+By default, the dashboard shows all detected VE nodes alongside one GPU (the lowest numbered AMD DRM card, falling back to NVIDIA index 0). Use `--ve` to select one or more specific VE nodes (`--ve 0`, `--ve 0,1`, or `--ve all`) and `--gpu-vendor` / `--gpu` to pick a specific GPU.
 
 ```sh
+vetop+ --list-ves
 vetop+ --list-gpus
 vetop+ --ve 0 --gpu-vendor amd --gpu 0
-vetop+ --ve 0 --gpu-vendor nvidia --gpu 1
+vetop+ --ve 0,1 --gpu-vendor nvidia --gpu 0
 ```
 
 | Source | Requirements | Readings |
@@ -50,6 +51,7 @@ AMD numbers refer to `cardN` in `/sys/class/drm`. NVIDIA numbers are NVML indice
 | Key | Action |
 |---|---|
 | Tab or t | Switch between overview and VE threads |
+| v / ← → / 0-9 | Switch the active VE for the cores and execution panels (multi-VE) |
 | s | Cycle sort by throughput, scheduled time, vector time and resident memory |
 | ↑ / ↓ or k / j | Scroll the table |
 | Space | Pause or resume the display |
@@ -91,7 +93,7 @@ The log reader recognizes llama-server timing lines. For RPC activity, an instru
 - **VL** is the mean element count per vector instruction. A full vector on VE1 has 256 elements. **GFLOP/s** uses the floating-point element count per wall-clock second.
 - **L1 miss** and **Port** show time spent on cache misses and CPU port conflicts. **LLC hit** shows the share of vector load elements served from the last-level cache. **Gelem/s** measures billions of vector load elements per second.
 - Memory capacity is displayed in GiB. Per-thread RSS is shared by the process. The traffic counter mode reports core–LLC transfer rates. Direct HBM bandwidth is unavailable in the default VE1 mode.
-- VE board power comes from VEDA when available. The fallback marked **12V** sums the auxiliary and slot rails. The temperature and rail mapping is specific to the 10CE.
+- VE board power comes from VEDA when available. The fallback marked **12V** sums the auxiliary and slot rails. The temperature and rail mapping supports VE10 and VE20 cards (10A/B/C/CE, 20A/B/C).
 
 The VE collector reads counters permitted by VEOS without changing the performance monitor mode. The core panel shows how many visible threads supplied usable counters. For definitions see the [NEC architecture guide](https://sxauroratsubasa.sakura.ne.jp/documents/guide/pdfs/Aurora_ISA_guide.pdf#page=34), [VEOS host interface](https://github.com/veos-sxarr-NEC/veosinfo/blob/master/veosinfo.h.in) and [SX-Aurora metric formulas](https://github.com/SX-Aurora/py-veosinfo/blob/master/veosinfo/metrics.py).
 

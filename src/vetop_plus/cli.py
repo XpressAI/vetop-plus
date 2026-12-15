@@ -10,7 +10,25 @@ import time
 from pathlib import Path
 
 from .display import View, colors
-from .metrics import Sampler, gpu_list
+from .metrics import Sampler, gpu_list, ve_devices, ve_list
+
+
+def parse_ves(spec):
+    if spec is None or spec.strip().lower() == "all":
+        return ve_devices() or [0]
+    nodes = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("empty VE node")
+        node = int(part)
+        if node < 0:
+            raise ValueError("negative VE node")
+        if node not in nodes:
+            nodes.append(node)
+    if not nodes:
+        raise ValueError("no VE nodes specified")
+    return nodes
 
 
 def arguments():
@@ -18,7 +36,13 @@ def arguments():
     parser.add_argument(
         "-i", "--interval", type=float, default=1, help="seconds per sample (0.25 to 10)"
     )
-    parser.add_argument("--ve", type=int, default=0, help="VE node number")
+    parser.add_argument(
+        "--ve",
+        type=str,
+        default=None,
+        help="VE node number(s), comma-separated or 'all' (default: all detected)",
+    )
+    parser.add_argument("--list-ves", action="store_true", help="show available VE node IDs and exit")
     parser.add_argument("--gpu", type=int, help="AMD DRM card number or NVIDIA NVML index")
     parser.add_argument(
         "--gpu-vendor",
@@ -48,7 +72,12 @@ def arguments():
     a = parser.parse_args()
     if not 0.25 <= a.interval <= 10 or (a.count is not None and a.count < 1):
         parser.error("interval must be 0.25 to 10 seconds and count must be positive")
-    if a.ve < 0 or (a.gpu is not None and a.gpu < 0):
+    try:
+        a.ves = parse_ves(a.ve)
+    except ValueError:
+        parser.error("--ve must be nonnegative integer(s), comma-separated, or 'all'")
+    a.ve = a.ves[0]
+    if a.gpu is not None and a.gpu < 0:
         parser.error("device numbers must be nonnegative")
     return a
 
@@ -83,6 +112,14 @@ def interactive(screen, sampler, view, args):
 
 def run():
     args = arguments()
+    if args.list_ves:
+        ves = list(ve_list())
+        if not ves:
+            print("No NEC Vector Engine devices found")
+        for node, name, pcie in ves:
+            extra = f"  ({pcie})" if pcie else ""
+            print(f"--ve {node}  {name}{extra}")
+        return
     if args.list_gpus:
         devices = list(gpu_list())
         if not devices:
